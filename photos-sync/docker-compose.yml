@@ -1,0 +1,20 @@
+# Container Manager project. Values come from .env next to this file (copy .env.example).
+services:
+  photosync:
+    build: .
+    image: photosync:0.1.0
+    container_name: photosync
+    # Run as the owner of the photo folder, so new files belong to that user.
+    user: "${PUID}:${PGID}"
+    environment:
+      TZ: ${TZ:-Europe/London}
+    volumes:
+      - "${PHOTOS_DIR}:/photos"
+      - ./config:/config
+      - ./state:/state
+      - ./work:/work
+    init: true
+    restart: unless-stopped
+    # Keep the small NAS responsive.
+    cpus: 1.0
+    mem_limit: 1g

@@ -1,0 +1,50 @@
+# photosync settings. Copy to config/photosync.toml. Every key is optional; these are the defaults.
+# Sections are only for reading ease: all keys are read as one list.
+
+[paths]
+# Paths inside the container (see docker-compose.yml).
+photos_dir = "/photos"
+state_dir = "/state"
+work_dir = "/work"
+rclone_config = "/config/rclone.conf"
+
+[google]
+# Remote names in rclone.conf.
+photos_remote = "gphotos:"
+drive_remote = "gdrive:"
+# Google Drive folder that Takeout writes exports to.
+takeout_folder = "Takeout"
+# Time zone the photos were taken in, for dates that come from Takeout sidecars.
+timezone = "Europe/London"
+
+[upload]
+# Google allows 10,000 Photos API requests per project per day; keep some room.
+daily_request_budget = 9000
+# Upload photos that are in no album (loose in a year folder, "Photos from <year>").
+upload_library_photos = true
+max_photo_mb = 200
+max_video_mb = 10240
+# Files uploaded at once (Google Photos batches are the same size).
+rclone_transfers = 8
+# Folders (directly under photos_dir) that are never uploaded or date-fixed.
+exclude_folders = ["Phone", "PhotoLibrary", "MobileBackup"]
+# Refuse to upload until fix-dates has run.
+require_fix_dates = true
+
+[fetch]
+# Folder names Takeout uses for Google Photos inside an export.
+takeout_photo_folder_names = ["Google Photos", "Google Foto", "Google Fotos", "Google Photo"]
+# Takeout folders that are never filed.
+takeout_skip_albums = ["Trash", "Bin", "Archive"]
+# Wait this long after the newest part of an export appears (Google may still be writing parts).
+export_min_age_hours = 2.0
+# Delete an export from Drive for good once it is filed.
+delete_remote_after_fetch = true
+# A different photo with the same name already in the folder: "keep-both" (name (2).jpg) or "skip".
+on_name_conflict = "keep-both"
+
+[schedule]
+# Local time of the nightly run. Both jobs are off until you switch them on.
+run_at = "02:30"
+run_upload_in_daemon = false
+run_fetch_in_daemon = false

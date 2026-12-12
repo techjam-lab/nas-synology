@@ -24,3 +24,13 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# Python
+__pycache__/
+*.pyc
+
+# photosync runtime folders and Google sign-in tokens: never commit
+photos-sync/config/
+photos-sync/state/
+photos-sync/work/
+rclone.conf
