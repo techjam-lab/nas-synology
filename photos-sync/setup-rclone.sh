@@ -38,8 +38,11 @@ client_secret=$(tr -d '[:space:]' <<<"$client_secret")
 
 umask 077
 mkdir -p "$(dirname -- "$conf")"
-tmp=$(mktemp "$(dirname -- "$conf")/.rclone.conf.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
+# Work in a private local folder: deleting files on a NAS share can leave copies (with tokens) in
+# its recycle bin.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tmp=$work/rclone.conf
 cat >"$tmp" <<EOF
 [gphotos]
 type = google photos

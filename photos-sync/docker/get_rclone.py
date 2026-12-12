@@ -16,7 +16,9 @@ if platform.machine() not in ("x86_64", "AMD64"):
     sys.exit(f"this image pins the linux-amd64 rclone build; machine is {platform.machine()}")
 name = f"rclone-v{version}-linux-amd64"
 url = f"https://downloads.rclone.org/v{version}/{name}.zip"
-data = urllib.request.urlopen(url, timeout=120).read()
+# downloads.rclone.org refuses Python's default "Python-urllib" user agent (HTTP 403).
+request = urllib.request.Request(url, headers={"User-Agent": "photosync-image-build (rclone download)"})
+data = urllib.request.urlopen(request, timeout=120).read()
 actual = hashlib.sha256(data).hexdigest()
 if actual != expected:
     sys.exit(f"checksum mismatch for {url}: expected {expected}, got {actual}")
