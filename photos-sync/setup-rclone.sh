@@ -7,8 +7,10 @@
 #   RCLONE=/path/to/rclone ./setup-rclone.sh ...   (to use a particular rclone)
 #
 # It asks for the OAuth client ID and secret of your own Google Cloud project (Desktop app
-# client), writes them into rclone.conf (never on a command line), then opens the browser twice
-# for you to sign in and allow access. rclone.conf then holds the sign-in tokens: keep it private.
+# client), writes them into a temporary rclone.conf (never on a command line), then opens the
+# browser twice for you to sign in and allow access. Only when both sign-ins and checks work is
+# the file moved into place, so after an error you can simply run the script again.
+# rclone.conf then holds the sign-in tokens: keep it private.
 set -euo pipefail
 
 conf=${1:-./config/rclone.conf}
@@ -28,12 +30,17 @@ fi
 read -rp "OAuth client ID: " client_id
 read -rsp "OAuth client secret (not shown): " client_secret
 echo
+# Pasted values often carry spaces or a stray line end.
+client_id=$(tr -d '[:space:]' <<<"$client_id")
+client_secret=$(tr -d '[:space:]' <<<"$client_secret")
 [[ $client_id == *.apps.googleusercontent.com ]] || die "that does not look like a Google OAuth client ID"
 [[ -n $client_secret ]] || die "no client secret given"
 
 umask 077
 mkdir -p "$(dirname -- "$conf")"
-cat >>"$conf" <<EOF
+tmp=$(mktemp "$(dirname -- "$conf")/.rclone.conf.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp" <<EOF
 [gphotos]
 type = google photos
 client_id = $client_id
@@ -47,16 +54,26 @@ client_secret = $client_secret
 scope = drive
 
 EOF
-chmod 600 "$conf" 2>/dev/null || true
+
+fail() { die "$1. Nothing was saved; check the client ID and secret, then run the script again."; }
 
 for remote in gphotos gdrive; do
   echo
   echo "== Sign in for '$remote': answer Y to 'Use web browser', then sign in and allow access =="
-  "$rclone" config reconnect "$remote:" --config "$conf"
+  "$rclone" config reconnect "$remote:" --config "$tmp" || fail "the $remote sign-in failed"
 done
 
 echo
 echo "== Checks =="
-"$rclone" lsd gdrive: --config "$conf" --max-depth 1 && echo "gdrive: OK"
-"$rclone" lsd gphotos:album --config "$conf" >/dev/null && echo "gphotos: OK (albums made by this app are listed only after uploads)"
+"$rclone" lsd gdrive: --config "$tmp" --max-depth 1 >/dev/null || fail "gdrive does not answer"
+echo "gdrive: OK"
+"$rclone" lsd gphotos:album --config "$tmp" >/dev/null || fail "gphotos does not answer"
+echo "gphotos: OK"
+
+if [[ -s $conf ]]; then
+  cat "$tmp" >>"$conf"
+else
+  cp "$tmp" "$conf"
+fi
+chmod 600 "$conf" 2>/dev/null || true
 echo "Done: $conf"
