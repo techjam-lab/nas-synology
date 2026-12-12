@@ -8,7 +8,11 @@ This module:
   * matches each sidecar to its photo (Takeout's naming is messy: truncated names,
     "(1)" copies, "-edited" versions, old and new sidecar names);
   * reads which photos already have a date (exiftool);
-  * writes the Takeout date only where a photo has none, and GPS only where it has none.
+  * writes the Takeout date only where a photo has none, and GPS only where it has none;
+  * distrusts a Takeout date whose year differs from the year folder the photo is filed in
+    (for a photo without a camera date, Google records when the file was copied or uploaded)
+    and uses the album's date instead: the median camera date of the other photos in the
+    same folder, or a parent folder up to the year folder, keeping the photos' order.
 Existing tags are never overwritten.
 """
 
@@ -22,7 +26,7 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 from zoneinfo import ZoneInfo
@@ -61,7 +65,7 @@ class Change:
     date: str          # exiftool date text written, "" if none
     gps: str           # "lat,lon" written, "" if none
     source: str        # sidecar file name, or "copy of <path>"
-    status: str        # planned | written | failed | unsupported
+    status: str        # planned | written | failed | unsupported | no-album-date
 
 
 # ---------------------------------------------------------------- sidecars
@@ -279,6 +283,99 @@ def write_args(path: Path, sc: Sidecar, tz: ZoneInfo, need_date: bool, need_gps:
     return args, date_text, gps_text
 
 
+# ---------------------------------------------------------------- album dates
+
+_YEAR_DIR_RE = re.compile(r"^((?:19|20)\d{2})$")
+_NAME_DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_]?(\d{2})[-_]?(\d{2})(?!\d)")
+_NAME_MS_RE = re.compile(r"(?<!\d)(1\d{12})(?!\d)")
+
+
+def folder_year(rel: Path) -> int | None:
+    """Year of a user year folder (`2019/...`); None for anything else, `Photos from 2019` included."""
+    m = _YEAR_DIR_RE.match(rel.parts[0]) if len(rel.parts) > 1 else None
+    return int(m.group(1)) if m else None
+
+
+def name_dates(name: str) -> set[str]:
+    """Dates (YYYY-MM-DD) found in a file name: IMG-20200908-WA0000, PXL_20260203_..., 1570039969956."""
+    out = {f"{y}-{mo}-{d}" for y, mo, d in _NAME_DATE_RE.findall(name)}
+    for ms in _NAME_MS_RE.findall(name):
+        try:
+            out.add(datetime.fromtimestamp(int(ms) / 1000, timezone.utc).strftime("%Y-%m-%d"))
+        except (OverflowError, ValueError):
+            pass
+    return out
+
+
+def _camera_date(tags: dict) -> datetime | None:
+    for key in ("DateTimeOriginal", "CreateDate"):
+        v = str(tags.get(key, "") or "").strip()[:19]
+        if v in _EMPTY_DATES or len(v) < 19:
+            continue
+        try:
+            return datetime.strptime(v, "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            continue
+    return None
+
+
+def doubtful(rel: Path, taken: datetime, tz: ZoneInfo) -> bool:
+    """A Takeout date outside the photo's year folder, not backed by a date in the file name."""
+    year = folder_year(rel)
+    if year is None:
+        return False
+    local = taken.astimezone(tz)
+    if local.year == year:
+        return False
+    return local.strftime("%Y-%m-%d") not in name_dates(rel.name)
+
+
+def album_dates(root: Path, items: list[tuple[Path, datetime]], known: dict[Path, dict], et: ExifTool,
+                tz: ZoneInfo) -> dict[Path, tuple[datetime, str]]:
+    """New dates for doubtful photos: the median camera date (in the photo's folder year) of the
+    other photos in the same folder, else in a parent folder up to the year folder. Photos of one
+    folder keep their order (by Takeout date, then name), one second apart.
+
+    `items`: (photo, Takeout date). `known`: exiftool tags already read. Returns photo -> (aware
+    local datetime, description); photos without any album date are left out.
+    """
+    tags = dict(known)
+    skip = {p for p, _ in items}
+    by_dir: dict[Path, list[tuple[Path, datetime]]] = {}
+    for p, taken in items:
+        by_dir.setdefault(p.parent, []).append((p, taken))
+
+    def dated_under(level: Path, year: int) -> list[datetime]:
+        files = [f for d in media.walk_dirs(level) for f in media.media_in(d) if f not in skip]
+        missing = [f for f in files if f not in tags]
+        if missing:
+            tags.update(et.read(missing))
+        dates = [_camera_date(tags.get(f, {})) for f in files]
+        return sorted(d for d in dates if d is not None and d.year == year)
+
+    out: dict[Path, tuple[datetime, str]] = {}
+    for d, group in sorted(by_dir.items()):
+        year = folder_year(d.relative_to(root) / "x")
+        if year is None:
+            continue
+        level = d
+        dates: list[datetime] = []
+        while True:
+            dates = dated_under(level, year)
+            if dates or level.parent == root or len(level.relative_to(root).parts) <= 1:
+                break
+            level = level.parent
+        if not dates:
+            continue
+        base = dates[len(dates) // 2]
+        where = level.relative_to(root).as_posix()
+        for i, (p, taken) in enumerate(sorted(group, key=lambda x: (x[1], x[0].name))):
+            when = (base + timedelta(seconds=i)).replace(tzinfo=tz)
+            out[p] = (when, f"album date: median of {len(dates)} camera dates in {where} "
+                            f"(Takeout had {taken.astimezone(tz):%Y-%m-%d})")
+    return out
+
+
 # ---------------------------------------------------------------- the job
 
 def fix_dates(root: Path, exclude: list[str], tz_name: str, dry_run: bool, report: Path | None,
@@ -339,11 +436,28 @@ def fix_dates(root: Path, exclude: list[str], tz_name: str, dry_run: bool, repor
 
     files = sorted(targets)
     tags = et.read(files) if files else {}
+
+    # Takeout dates outside the photo's year folder: use the album's date instead.
+    suspects = [(p, targets[p][0].taken) for p in files
+                if targets[p][0].taken is not None and not has_date(tags.get(p, {}))
+                and doubtful(p.relative_to(root), targets[p][0].taken, tz)]
+    replaced = album_dates(root, suspects, tags, et, tz) if suspects else {}
+    suspect_set = {p for p, _ in suspects}
+    no_album_date = 0
+
     changes: list[Change] = []
     commands: list[tuple[Path, list[str]]] = []
     unsupported = 0
     for p in files:
         sc, source = targets[p]
+        if p in replaced:
+            when, why = replaced[p]
+            sc = Sidecar(sc.json_path, when.astimezone(timezone.utc), sc.lat, sc.lon, sc.alt)
+            source = f"{why}; from {source}"
+        elif p in suspect_set:
+            no_album_date += 1
+            changes.append(Change(p, "", "", f"Takeout date outside the year folder; {source}", "no-album-date"))
+            continue
         t = tags.get(p, {})
         args, date_text, gps_text = write_args(p, sc, tz, need_date=not has_date(t), need_gps=not has_gps(t))
         if not args:
@@ -384,6 +498,8 @@ def fix_dates(root: Path, exclude: list[str], tz_name: str, dry_run: bool, repor
         "files_to_change": len(commands),
         "dates": sum(1 for c in changes if c.date),
         "gps": sum(1 for c in changes if c.gps),
+        "album_dates": len(replaced),
+        "no_album_date": no_album_date,
         "unsupported_formats": unsupported,
         "written": sum(1 for c in changes if c.status == "written"),
         "failed": sum(1 for c in changes if c.status == "failed"),

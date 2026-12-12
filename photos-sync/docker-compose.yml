@@ -13,6 +13,8 @@ services:
       - ./config:/config
       - ./state:/state
       - ./work:/work
+      # The code from this folder, so a code update needs only a restart (no rebuild).
+      - ./photosync:/app/photosync:ro
     init: true
     restart: unless-stopped
     # Keep the small NAS responsive. Synology kernels cannot enforce a hard CPU limit ("NanoCPUs

@@ -131,7 +131,8 @@ class FixDates(TempCase):
         self.make("2018/Other/IMG_0001.jpg", b"another")
         self.make("2019/X/IMG_0002.jpg", b"two")                           # one file, two sidecar dates
         album = self.photos / "Trip 2017"
-        sidecar(album / "IMG-20171122-WA0002.jpg.supplemental-metadata.json", "IMG-20171122-WA0002.jpg")
+        sidecar(album / "IMG-20171122-WA0002.jpg.supplemental-metadata.json", "IMG-20171122-WA0002.jpg",
+                1511352000)                                                   # 2017-11-22, as in the name
         sidecar(album / "IMG_0001.jpg.supplemental-metadata.json", "IMG_0001.jpg")
         sidecar(album / "IMG_0002.jpg.supplemental-metadata.json", "IMG_0002.jpg", TS_SUMMER)
         sidecar(self.photos / "Photos from 2019/IMG_0002.jpg.supplemental-metadata.json", "IMG_0002.jpg", TS_WINTER)
@@ -140,6 +141,54 @@ class FixDates(TempCase):
         self.assertEqual([p for p, _ in et.written], [moved])
         self.assertEqual(r["matched_by_name_elsewhere"], 1)
         self.assertEqual(r["names_ambiguous"], 2)
+
+    def test_doubtful_dates_take_the_album_date(self):
+        TS_COPY = 1625844347                                                 # 2021-07-09: a copy date
+        cam = {}
+        for i, (n, stamp) in enumerate([("C1.jpg", "2019:09:10 10:00:00"), ("C2.jpg", "2019:09:12 10:00:00"),
+                                        ("C3.jpg", "2019:09:14 10:00:00")]):
+            cam[self.make(f"2019/Trip/Town/{n}", bytes([i]))] = {"DateTimeOriginal": stamp}
+        a = self.make("2019/Trip/Town/A.jpg", b"a")
+        b = self.make("2019/Trip/Town/B.jpg", b"b")
+        sidecar(self.photos / "2019/Trip/Town/A.jpg.supplemental-metadata.json", "A.jpg", TS_COPY + 5)
+        sidecar(self.photos / "2019/Trip/Town/B.jpg.supplemental-metadata.json", "B.jpg", TS_COPY)
+        # Album without its own camera dates: falls back to the parent folder (2019/Trip).
+        c = self.make("2019/Trip/Beach/D.jpg", b"d")
+        sidecar(self.photos / "2019/Trip/Beach/D.jpg.supplemental-metadata.json", "D.jpg", TS_COPY)
+        # Date in the file name agrees with Takeout: trusted, although the folder says 2014.
+        w = self.make("2014/Misc/IMG-20200908-WA0000.jpg", b"w")
+        sidecar(self.photos / "2014/Misc/IMG-20200908-WA0000.jpg.supplemental-metadata.json",
+                "IMG-20200908-WA0000.jpg", 1599554644)                      # 2020-09-08
+        # Nothing dated in that year anywhere up to the year folder: left undated.
+        n = self.make("2012/Misc/N.jpg", b"n")
+        sidecar(self.photos / "2012/Misc/N.jpg.supplemental-metadata.json", "N.jpg", TS_COPY)
+        # Takeout year folder: never second-guessed.
+        t = self.make("Photos from 2021/T.jpg", b"t")
+        sidecar(self.photos / "Photos from 2021/T.jpg.supplemental-metadata.json", "T.jpg", TS_COPY)
+
+        et = FakeExifTool(cam)
+        report = self.cfg.state_dir / "r.csv"
+        r = metadata.fix_dates(self.photos, [], "Europe/London", False, report, et)
+        w_args = {p.name: args for p, args in et.written}
+        self.assertIn("-DateTimeOriginal=2019:09:12 10:00:00", w_args["B.jpg"])      # median, first in order
+        self.assertIn("-DateTimeOriginal=2019:09:12 10:00:01", w_args["A.jpg"])      # keeps the order
+        self.assertIn("-DateTimeOriginal=2019:09:12 10:00:00", w_args["D.jpg"])      # from the parent folder
+        self.assertIn("-DateTimeOriginal=2020:09:08 09:44:04", w_args["IMG-20200908-WA0000.jpg"])
+        self.assertIn("-DateTimeOriginal=2021:07:09 16:25:47", w_args["T.jpg"])
+        self.assertNotIn("N.jpg", w_args)
+        self.assertEqual(r["album_dates"], 3)
+        self.assertEqual(r["no_album_date"], 1)
+        text = report.read_text()
+        self.assertIn("album date: median of 3 camera dates in 2019/Trip/Town", text)
+        self.assertIn("album date: median of 3 camera dates in 2019/Trip ", text)
+        self.assertIn("no-album-date", text)
+
+    def test_name_dates(self):
+        self.assertEqual(metadata.name_dates("IMG_20170903_141557.jpg"), {"2017-09-03"})
+        self.assertEqual(metadata.name_dates("1570039969956.jpg"), {"2019-10-02"})
+        self.assertEqual(metadata.name_dates("HQ25.JPG"), set())
+        self.assertIsNone(metadata.folder_year(Path("Photos from 2019/a.jpg")))
+        self.assertEqual(metadata.folder_year(Path("2019/Trip/a.jpg")), 2019)
 
     def test_excluded_folder_untouched(self):
         self.make("MobileBackup/IMG_9.jpg")
